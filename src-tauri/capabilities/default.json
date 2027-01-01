@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-window",
+  "description": "主窗口最小权限集：仅允许调用后端白名单命令（list_apps/rescan_apps/launch_app/get_app_status/set_autostart/hide_window/save_layout/update_settings）与监听后端事件（core:event:allow-listen）；不含任何插件权限",
+  "windows": ["main"],
+  "permissions": [
+    "allow-list-apps",
+    "allow-rescan-apps",
+    "allow-launch-app",
+    "allow-get-app-status",
+    "allow-set-autostart",
+    "allow-hide-window",
+    "allow-save-layout",
+    "allow-update-settings",
+    "core:event:allow-listen"
+  ]
+}
