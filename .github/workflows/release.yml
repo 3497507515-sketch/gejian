@@ -1,0 +1,110 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows Installer & Portable ZIP
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js (pinned via .nvmrc)
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Read locked Rust toolchain from rust-toolchain.toml
+        id: rust-toolchain-file
+        shell: pwsh
+        run: |
+          $match = Select-String -Path rust-toolchain.toml -Pattern '^\s*channel\s*=\s*"([^"]+)"'
+          if (-not $match) { throw "Failed to parse channel from rust-toolchain.toml" }
+          $channel = $match.Matches[0].Groups[1].Value
+          "toolchain=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Setup Rust toolchain (pinned via rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-toolchain-file.outputs.toolchain }}
+          target: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify frontend checks and tests
+        run: |
+          pnpm audit
+          pnpm typecheck
+          pnpm test
+
+      - name: Verify Rust formatting, clippy, and tests
+        working-directory: src-tauri
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+      - name: Build NSIS installer and release binary
+        run: pnpm tauri build
+
+      - name: Package portable ZIP and generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $version = $pkg.version
+          $outDir = "release-artifacts"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $nsisSetup = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $nsisSetup) { throw "NSIS setup executable not found" }
+          Copy-Item $nsisSetup.FullName -Destination (Join-Path $outDir $nsisSetup.Name)
+
+          $portableStage = Join-Path $outDir "portable-stage"
+          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+          Copy-Item "src-tauri/target/release/gejian.exe" -Destination (Join-Path $portableStage "gejian.exe")
+          Copy-Item "LICENSE" -Destination (Join-Path $portableStage "LICENSE")
+          @"
+          格间 Gejian v$version (Portable)
+          ================================
+          1. 直接运行 gejian.exe 即可使用（默认快捷键 Ctrl+Shift+Space）。
+          2. 运行依赖 Microsoft Edge WebView2 Runtime（Windows 10/11 通常已自带）。
+          3. 个人布局与设置保存在 %APPDATA%\com.caiyudawang.gejian。
+          "@ | Set-Content -Path (Join-Path $portableStage "README-PORTABLE.txt") -Encoding UTF8
+
+          $portableZipName = "gejian_${version}_x64-portable.zip"
+          $portableZipPath = Join-Path $outDir $portableZipName
+          Compress-Archive -Path "$portableStage\*" -DestinationPath $portableZipPath -Force
+          Remove-Item -Recurse -Force $portableStage
+
+          $hashes = @()
+          foreach ($file in @((Join-Path $outDir $nsisSetup.Name), $portableZipPath)) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLowerInvariant()
+            $hashes += "$h  $(Split-Path $file -Leaf)"
+          }
+          $hashes | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding UTF8
+          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+
+      - name: Upload release artifacts for manual review (no auto-publish)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gejian-windows-${{ github.ref_name }}
+          path: release-artifacts/*
+          if-no-files-found: error
